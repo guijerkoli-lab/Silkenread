@@ -1,0 +1,699 @@
+-- ╔══════════════════════════════════════════════╗
+-- ║           ESP Script - Seu Jogo              ║
+-- ║     LocalScript (StarterPlayerScripts)       ║
+-- ╚══════════════════════════════════════════════╝
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Camera = workspace.CurrentCamera
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+-- ══════════════════════════════════════
+--  CONFIGURAÇÕES PADRÃO
+-- ══════════════════════════════════════
+local Config = {
+    ESP_Enabled     = false,
+    HitboxEnabled   = false,
+    HitboxSize      = 0.1,      -- 0.1 a 3
+    HitboxShape     = "Square", -- "Square" ou "Round"
+    HitboxParts     = {
+        Head  = true,
+        Neck  = true,
+        Chest = true,
+    },
+    TeamCheck       = true,
+    AllyRadius      = 22,       -- studs — janela de detecção de aliados ao nascer
+    AllyMemory      = {},       -- [userId] = true
+    BoxColorVisible = Color3.fromRGB(0, 255, 0),
+    BoxColorHidden  = Color3.fromRGB(255, 0, 0),
+}
+
+-- ══════════════════════════════════════
+--  DETECÇÃO DE ALIADOS (spawn-radius)
+-- ══════════════════════════════════════
+-- Quando o personagem local spawna, jogadores dentro de AllyRadius
+-- studs são registrados como aliados e serão ignorados pelo ESP.
+
+local function RegisterAlliesOnSpawn(char)
+    task.wait(0.3) -- aguarda outros personagens carregarem
+    Config.AllyMemory = {}
+    local myRoot = char:FindFirstChild("HumanoidRootPart")
+    if not myRoot then return end
+
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p == LocalPlayer then continue end
+        local c = p.Character
+        if not c then continue end
+        local r = c:FindFirstChild("HumanoidRootPart")
+        if r and (r.Position - myRoot.Position).Magnitude <= Config.AllyRadius then
+            Config.AllyMemory[p.UserId] = true
+        end
+    end
+end
+
+LocalPlayer.CharacterAdded:Connect(RegisterAlliesOnSpawn)
+if LocalPlayer.Character then
+    task.spawn(RegisterAlliesOnSpawn, LocalPlayer.Character)
+end
+
+-- ══════════════════════════════════════
+--  HELPERS
+-- ══════════════════════════════════════
+local function IsAlly(player)
+    if not Config.TeamCheck then return false end
+    return Config.AllyMemory[player.UserId] == true
+end
+
+local function IsOnScreen(position)
+    local _, onScreen = Camera:WorldToViewportPoint(position)
+    return onScreen
+end
+
+local function WorldToScreen(pos)
+    local screenPos, onScreen = Camera:WorldToViewportPoint(pos)
+    return Vector2.new(screenPos.X, screenPos.Y), onScreen
+end
+
+-- Retorna os 8 cantos de um BoundingBox no espaço de tela
+local function GetBoundingBox(character)
+    local min = Vector3.new(math.huge, math.huge, math.huge)
+    local max = Vector3.new(-math.huge, -math.huge, -math.huge)
+
+    for _, part in ipairs(character:GetDescendants()) do
+        if part:IsA("BasePart") then
+            local size = part.Size
+            local cf   = part.CFrame
+            for _, corner in ipairs({
+                Vector3.new( size.X,  size.Y,  size.Z),
+                Vector3.new(-size.X,  size.Y,  size.Z),
+                Vector3.new( size.X, -size.Y,  size.Z),
+                Vector3.new(-size.X, -size.Y,  size.Z),
+                Vector3.new( size.X,  size.Y, -size.Z),
+                Vector3.new(-size.X,  size.Y, -size.Z),
+                Vector3.new( size.X, -size.Y, -size.Z),
+                Vector3.new(-size.X, -size.Y, -size.Z),
+            }) do
+                local world = cf:PointToWorldSpace(corner * 0.5)
+                local screen, onScreen = Camera:WorldToViewportPoint(world)
+                if onScreen then
+                    min = Vector3.new(
+                        math.min(min.X, screen.X),
+                        math.min(min.Y, screen.Y), 0)
+                    max = Vector3.new(
+                        math.max(max.X, screen.X),
+                        math.max(max.Y, screen.Y), 0)
+                end
+            end
+        end
+    end
+
+    if min.X == math.huge then return nil end
+    return min, max
+end
+
+-- ══════════════════════════════════════
+--  HITBOX EXPANSION
+-- ══════════════════════════════════════
+local OriginalSizes = {}
+
+local function ApplyHitbox(character)
+    local scale = Config.HitboxSize
+    local partsToExpand = {
+        Head  = Config.HitboxParts.Head,
+        UpperTorso = Config.HitboxParts.Chest,
+        LowerTorso = Config.HitboxParts.Chest,
+        HumanoidRootPart = Config.HitboxParts.Chest,
+        -- Neck aproximado pelo UpperTorso topo
+    }
+
+    for partName, enabled in pairs(partsToExpand) do
+        local part = character:FindFirstChild(partName)
+        if part and part:IsA("BasePart") then
+            if not OriginalSizes[part] then
+                OriginalSizes[part] = part.Size
+            end
+            if enabled then
+                local orig = OriginalSizes[part]
+                if Config.HitboxShape == "Round" then
+                    -- Aproxima esfera aumentando uniformemente
+                    local s = math.max(orig.X, orig.Y, orig.Z) * (1 + scale)
+                    part.Size = Vector3.new(s, s, s)
+                else
+                    part.Size = orig * (1 + scale)
+                end
+            else
+                part.Size = OriginalSizes[part]
+            end
+        end
+    end
+
+    -- Neck: parte superior do UpperTorso simulada via Head base
+    if Config.HitboxParts.Neck then
+        local head = character:FindFirstChild("Head")
+        if head and head:IsA("BasePart") then
+            if not OriginalSizes[head] then
+                OriginalSizes[head] = head.Size
+            end
+            local orig = OriginalSizes[head]
+            if Config.HitboxShape == "Round" then
+                local s = math.max(orig.X, orig.Y, orig.Z) * (1 + scale * 1.2)
+                head.Size = Vector3.new(s, s, s)
+            else
+                head.Size = orig * (1 + scale * 1.2)
+            end
+        end
+    end
+end
+
+local function ResetHitbox(character)
+    for part, origSize in pairs(OriginalSizes) do
+        if part and part.Parent then
+            part.Size = origSize
+        end
+    end
+    OriginalSizes = {}
+end
+
+-- ══════════════════════════════════════
+--  DRAWING (usando Drawing API do executor
+--   ou fallback com BillboardGui se não disponível)
+-- ══════════════════════════════════════
+
+-- Detecta se o ambiente tem Drawing API (executores como Synapse, KRNL etc.)
+local hasDrawing = (typeof(Drawing) ~= "nil")
+
+-- Tabela de objetos de desenho por jogador
+local ESPObjects = {}
+
+local function CreateESPForPlayer(player)
+    if ESPObjects[player] then return end
+    local obj = {}
+
+    if hasDrawing then
+        -- Box (4 linhas)
+        obj.Lines = {}
+        for i = 1, 4 do
+            local line = Drawing.new("Line")
+            line.Thickness = 1.5
+            line.Visible   = false
+            table.insert(obj.Lines, line)
+        end
+        -- Nome
+        obj.Label = Drawing.new("Text")
+        obj.Label.Size     = 13
+        obj.Label.Center   = true
+        obj.Label.Outline  = true
+        obj.Label.Visible  = false
+    else
+        -- Fallback: BillboardGui simples
+        local bb = Instance.new("BillboardGui")
+        bb.Name          = "ESP_" .. player.Name
+        bb.AlwaysOnTop   = true
+        bb.Size          = UDim2.new(0, 4, 0, 4)
+        bb.StudsOffset   = Vector3.new(0, 3, 0)
+
+        local frame = Instance.new("Frame", bb)
+        frame.Size            = UDim2.new(1, 0, 1, 0)
+        frame.BackgroundColor3 = Color3.fromRGB(255, 0, 0)
+        frame.BorderSizePixel = 0
+
+        local lbl = Instance.new("TextLabel", bb)
+        lbl.Size              = UDim2.new(1, 0, 0, 14)
+        lbl.Position          = UDim2.new(0, 0, -1.2, 0)
+        lbl.BackgroundTransparency = 1
+        lbl.TextColor3        = Color3.fromRGB(255, 255, 255)
+        lbl.TextStrokeTransparency = 0
+        lbl.TextScaled        = true
+        lbl.Font              = Enum.Font.GothamBold
+        lbl.Text              = player.Name
+
+        obj.Billboard = bb
+        obj.Frame     = frame
+        obj.Label     = lbl
+    end
+
+    ESPObjects[player] = obj
+end
+
+local function RemoveESPForPlayer(player)
+    local obj = ESPObjects[player]
+    if not obj then return end
+
+    if hasDrawing then
+        if obj.Lines then
+            for _, l in ipairs(obj.Lines) do l:Remove() end
+        end
+        if obj.Label then obj.Label:Remove() end
+    else
+        if obj.Billboard then obj.Billboard:Destroy() end
+    end
+
+    ESPObjects[player] = nil
+end
+
+local function UpdateESP()
+    if not Config.ESP_Enabled then
+        -- Esconde tudo
+        for player, obj in pairs(ESPObjects) do
+            if hasDrawing then
+                if obj.Lines then for _, l in ipairs(obj.Lines) do l.Visible = false end end
+                if obj.Label then obj.Label.Visible = false end
+            else
+                if obj.Billboard then obj.Billboard.Enabled = false end
+            end
+        end
+        return
+    end
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player == LocalPlayer then continue end
+        if IsAlly(player) then
+            -- Esconde aliado
+            local obj = ESPObjects[player]
+            if obj then
+                if hasDrawing then
+                    if obj.Lines then for _, l in ipairs(obj.Lines) do l.Visible = false end end
+                    if obj.Label then obj.Label.Visible = false end
+                else
+                    if obj.Billboard then obj.Billboard.Enabled = false end
+                end
+            end
+            continue
+        end
+
+        local char = player.Character
+        if not char then continue end
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if not hum or hum.Health <= 0 then continue end
+        local root = char:FindFirstChild("HumanoidRootPart")
+        if not root then continue end
+
+        CreateESPForPlayer(player)
+        local obj = ESPObjects[player]
+
+        local visible  = IsOnScreen(root.Position)
+        local color    = visible and Config.BoxColorVisible or Config.BoxColorHidden
+
+        if hasDrawing then
+            local minBox, maxBox = GetBoundingBox(char)
+            if not minBox then
+                if obj.Lines then for _, l in ipairs(obj.Lines) do l.Visible = false end end
+                if obj.Label then obj.Label.Visible = false end
+                continue
+            end
+
+            local x1, y1 = minBox.X, minBox.Y
+            local x2, y2 = maxBox.X, maxBox.Y
+
+            -- 4 lados: top, bottom, left, right
+            local corners = {
+                {Vector2.new(x1,y1), Vector2.new(x2,y1)}, -- top
+                {Vector2.new(x1,y2), Vector2.new(x2,y2)}, -- bottom
+                {Vector2.new(x1,y1), Vector2.new(x1,y2)}, -- left
+                {Vector2.new(x2,y1), Vector2.new(x2,y2)}, -- right
+            }
+            for i, seg in ipairs(corners) do
+                local l = obj.Lines[i]
+                l.From    = seg[1]
+                l.To      = seg[2]
+                l.Color   = color
+                l.Visible = true
+            end
+
+            -- Label acima
+            if obj.Label then
+                local dist = math.floor((root.Position - Camera.CFrame.Position).Magnitude)
+                obj.Label.Text     = player.Name .. " [" .. dist .. "m]"
+                obj.Label.Color    = color
+                obj.Label.Position = Vector2.new((x1+x2)/2, y1 - 16)
+                obj.Label.Visible  = true
+            end
+
+        else
+            -- Fallback Billboard
+            if obj.Billboard then
+                obj.Billboard.Enabled    = true
+                obj.Frame.BackgroundColor3 = color
+                obj.Billboard.Adornee    = root
+                if not obj.Billboard.Parent then
+                    obj.Billboard.Parent = root
+                end
+            end
+        end
+
+        -- Hitbox
+        if Config.HitboxEnabled then
+            ApplyHitbox(char)
+        else
+            ResetHitbox(char)
+        end
+    end
+end
+
+-- Limpa ESP de jogadores que saíram
+Players.PlayerRemoving:Connect(function(p)
+    RemoveESPForPlayer(p)
+end)
+
+-- ══════════════════════════════════════
+--  GUI — MENU
+-- ══════════════════════════════════════
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name             = "ESPMenu"
+ScreenGui.ResetOnSpawn     = false
+ScreenGui.ZIndexBehavior   = Enum.ZIndexBehavior.Sibling
+ScreenGui.Parent           = PlayerGui
+
+-- ── Botão de abrir/fechar ──
+local ToggleBtn = Instance.new("TextButton")
+ToggleBtn.Size              = UDim2.new(0, 80, 0, 28)
+ToggleBtn.Position          = UDim2.new(0, 10, 0.5, -14)
+ToggleBtn.BackgroundColor3  = Color3.fromRGB(20, 20, 30)
+ToggleBtn.TextColor3        = Color3.fromRGB(220, 220, 255)
+ToggleBtn.Font              = Enum.Font.GothamBold
+ToggleBtn.TextSize          = 13
+ToggleBtn.Text              = "≡  MENU"
+ToggleBtn.BorderSizePixel   = 0
+ToggleBtn.Parent            = ScreenGui
+Instance.new("UICorner", ToggleBtn).CornerRadius = UDim.new(0, 6)
+
+-- ── Painel principal ──
+local Panel = Instance.new("Frame")
+Panel.Size              = UDim2.new(0, 240, 0, 430)
+Panel.Position          = UDim2.new(0, 100, 0.5, -215)
+Panel.BackgroundColor3  = Color3.fromRGB(15, 15, 22)
+Panel.BorderSizePixel   = 0
+Panel.Visible           = false
+Panel.Parent            = ScreenGui
+Instance.new("UICorner", Panel).CornerRadius = UDim.new(0, 10)
+
+-- Borda sutil
+local Stroke = Instance.new("UIStroke", Panel)
+Stroke.Color     = Color3.fromRGB(80, 80, 140)
+Stroke.Thickness = 1.5
+
+-- Título
+local Title = Instance.new("TextLabel", Panel)
+Title.Size              = UDim2.new(1, 0, 0, 36)
+Title.BackgroundColor3  = Color3.fromRGB(30, 30, 50)
+Title.TextColor3        = Color3.fromRGB(180, 180, 255)
+Title.Font              = Enum.Font.GothamBold
+Title.TextSize          = 15
+Title.Text              = "⚙  ESP / HITBOX"
+Title.BorderSizePixel   = 0
+Instance.new("UICorner", Title).CornerRadius = UDim.new(0, 8)
+
+-- ── Utilitário para criar itens de UI ──
+local yOffset = 44
+
+local function MakeLabel(text, color)
+    local lbl = Instance.new("TextLabel", Panel)
+    lbl.Size             = UDim2.new(1, -20, 0, 18)
+    lbl.Position         = UDim2.new(0, 10, 0, yOffset)
+    lbl.BackgroundTransparency = 1
+    lbl.TextColor3       = color or Color3.fromRGB(140, 140, 180)
+    lbl.Font             = Enum.Font.GothamBold
+    lbl.TextSize         = 11
+    lbl.TextXAlignment   = Enum.TextXAlignment.Left
+    lbl.Text             = text
+    yOffset = yOffset + 20
+    return lbl
+end
+
+local function MakeToggle(labelText, default, callback)
+    local row = Instance.new("Frame", Panel)
+    row.Size              = UDim2.new(1, -20, 0, 26)
+    row.Position          = UDim2.new(0, 10, 0, yOffset)
+    row.BackgroundTransparency = 1
+
+    local lbl = Instance.new("TextLabel", row)
+    lbl.Size            = UDim2.new(1, -50, 1, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.TextColor3      = Color3.fromRGB(210, 210, 240)
+    lbl.Font            = Enum.Font.Gotham
+    lbl.TextSize        = 12
+    lbl.TextXAlignment  = Enum.TextXAlignment.Left
+    lbl.Text            = labelText
+
+    local btn = Instance.new("TextButton", row)
+    btn.Size             = UDim2.new(0, 42, 0, 20)
+    btn.Position         = UDim2.new(1, -42, 0.5, -10)
+    btn.Font             = Enum.Font.GothamBold
+    btn.TextSize         = 10
+    btn.BorderSizePixel  = 0
+
+    local state = default
+    local function Refresh()
+        if state then
+            btn.BackgroundColor3 = Color3.fromRGB(60, 200, 100)
+            btn.TextColor3       = Color3.fromRGB(255, 255, 255)
+            btn.Text             = "ON"
+        else
+            btn.BackgroundColor3 = Color3.fromRGB(180, 50, 50)
+            btn.TextColor3       = Color3.fromRGB(255, 255, 255)
+            btn.Text             = "OFF"
+        end
+    end
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 5)
+    Refresh()
+
+    btn.MouseButton1Click:Connect(function()
+        state = not state
+        Refresh()
+        callback(state)
+    end)
+
+    yOffset = yOffset + 30
+    return btn, function() return state end
+end
+
+local function MakeSlider(labelText, min, max, default, step, callback)
+    local lbl = Instance.new("TextLabel", Panel)
+    lbl.Size            = UDim2.new(1, -20, 0, 16)
+    lbl.Position        = UDim2.new(0, 10, 0, yOffset)
+    lbl.BackgroundTransparency = 1
+    lbl.TextColor3      = Color3.fromRGB(210, 210, 240)
+    lbl.Font            = Enum.Font.Gotham
+    lbl.TextSize        = 12
+    lbl.TextXAlignment  = Enum.TextXAlignment.Left
+    lbl.Text            = labelText .. ": " .. default
+    yOffset = yOffset + 18
+
+    local track = Instance.new("Frame", Panel)
+    track.Size              = UDim2.new(1, -20, 0, 10)
+    track.Position          = UDim2.new(0, 10, 0, yOffset)
+    track.BackgroundColor3  = Color3.fromRGB(40, 40, 60)
+    track.BorderSizePixel   = 0
+    Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
+
+    local fill = Instance.new("Frame", track)
+    fill.Size              = UDim2.new((default - min)/(max - min), 0, 1, 0)
+    fill.BackgroundColor3  = Color3.fromRGB(100, 100, 220)
+    fill.BorderSizePixel   = 0
+    Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
+
+    local dragging = false
+    track.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging = true
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging = false
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+            local absPos  = track.AbsolutePosition.X
+            local absSize = track.AbsoluteSize.X
+            local rel     = math.clamp((input.Position.X - absPos) / absSize, 0, 1)
+            local raw     = min + rel * (max - min)
+            local snapped = math.floor(raw / step + 0.5) * step
+            snapped       = math.clamp(snapped, min, max)
+            fill.Size     = UDim2.new((snapped - min)/(max - min), 0, 1, 0)
+            lbl.Text      = labelText .. ": " .. string.format("%.2f", snapped)
+            callback(snapped)
+        end
+    end)
+
+    yOffset = yOffset + 16
+    return fill
+end
+
+local function MakeSelector(labelText, options, default, callback)
+    local lbl = Instance.new("TextLabel", Panel)
+    lbl.Size            = UDim2.new(1, -20, 0, 16)
+    lbl.Position        = UDim2.new(0, 10, 0, yOffset)
+    lbl.BackgroundTransparency = 1
+    lbl.TextColor3      = Color3.fromRGB(210, 210, 240)
+    lbl.Font            = Enum.Font.Gotham
+    lbl.TextSize        = 12
+    lbl.TextXAlignment  = Enum.TextXAlignment.Left
+    lbl.Text            = labelText
+    yOffset = yOffset + 18
+
+    local row = Instance.new("Frame", Panel)
+    row.Size              = UDim2.new(1, -20, 0, 24)
+    row.Position          = UDim2.new(0, 10, 0, yOffset)
+    row.BackgroundTransparency = 1
+
+    local btnWidth = (220 / #options)
+    local buttons  = {}
+    local selected = default
+
+    local function Refresh()
+        for _, b in ipairs(buttons) do
+            if b.Text == selected then
+                b.BackgroundColor3 = Color3.fromRGB(80, 80, 200)
+                b.TextColor3       = Color3.fromRGB(255, 255, 255)
+            else
+                b.BackgroundColor3 = Color3.fromRGB(35, 35, 55)
+                b.TextColor3       = Color3.fromRGB(160, 160, 200)
+            end
+        end
+    end
+
+    for i, opt in ipairs(options) do
+        local b = Instance.new("TextButton", row)
+        b.Size            = UDim2.new(0, btnWidth - 4, 1, 0)
+        b.Position        = UDim2.new(0, (i-1)*btnWidth, 0, 0)
+        b.Font            = Enum.Font.GothamBold
+        b.TextSize        = 11
+        b.Text            = opt
+        b.BorderSizePixel = 0
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 5)
+        b.MouseButton1Click:Connect(function()
+            selected = opt
+            Refresh()
+            callback(opt)
+        end)
+        table.insert(buttons, b)
+    end
+
+    Refresh()
+    yOffset = yOffset + 30
+end
+
+local function Divider()
+    local d = Instance.new("Frame", Panel)
+    d.Size              = UDim2.new(1, -20, 0, 1)
+    d.Position          = UDim2.new(0, 10, 0, yOffset)
+    d.BackgroundColor3  = Color3.fromRGB(50, 50, 80)
+    d.BorderSizePixel   = 0
+    yOffset = yOffset + 8
+end
+
+-- ══════════════════════════════════════
+--  MONTAGEM DO MENU
+-- ══════════════════════════════════════
+
+MakeLabel("─── ESP", Color3.fromRGB(160, 160, 255))
+MakeToggle("Ativar ESP", Config.ESP_Enabled, function(v)
+    Config.ESP_Enabled = v
+    if not v then
+        for player, obj in pairs(ESPObjects) do
+            if hasDrawing then
+                if obj.Lines then for _, l in ipairs(obj.Lines) do l.Visible = false end end
+                if obj.Label then obj.Label.Visible = false end
+            else
+                if obj.Billboard then obj.Billboard.Enabled = false end
+            end
+        end
+    end
+end)
+MakeToggle("Team Check (só inimigos)", Config.TeamCheck, function(v)
+    Config.TeamCheck = v
+end)
+
+Divider()
+MakeLabel("─── HITBOX", Color3.fromRGB(160, 160, 255))
+MakeToggle("Ativar Hitbox", Config.HitboxEnabled, function(v)
+    Config.HitboxEnabled = v
+    if not v then
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= LocalPlayer and p.Character then
+                ResetHitbox(p.Character)
+            end
+        end
+    end
+end)
+
+MakeSlider("Tamanho Hitbox", 0.1, 3, Config.HitboxSize, 0.05, function(v)
+    Config.HitboxSize = v
+end)
+
+MakeSelector("Forma da Hitbox", {"Square", "Round"}, Config.HitboxShape, function(v)
+    Config.HitboxShape = v
+end)
+
+Divider()
+MakeLabel("  Partes da Hitbox:", Color3.fromRGB(140, 140, 200))
+MakeToggle("Cabeça (Head)", Config.HitboxParts.Head, function(v)
+    Config.HitboxParts.Head = v
+end)
+MakeToggle("Pescoço (Neck)", Config.HitboxParts.Neck, function(v)
+    Config.HitboxParts.Neck = v
+end)
+MakeToggle("Peito (Chest)", Config.HitboxParts.Chest, function(v)
+    Config.HitboxParts.Chest = v
+end)
+
+-- Ajusta altura do painel dinamicamente
+Panel.Size = UDim2.new(0, 240, 0, yOffset + 10)
+
+-- ══════════════════════════════════════
+--  ARRASTAR O PAINEL
+-- ══════════════════════════════════════
+do
+    local dragging, dragInput, startPos, startFrame
+    Title.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging   = true
+            startPos   = input.Position
+            startFrame = Panel.Position
+        end
+    end)
+    Title.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging = false
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+            local delta = input.Position - startPos
+            Panel.Position = UDim2.new(
+                startFrame.X.Scale,
+                startFrame.X.Offset + delta.X,
+                startFrame.Y.Scale,
+                startFrame.Y.Offset + delta.Y
+            )
+        end
+    end)
+end
+
+-- ══════════════════════════════════════
+--  ABRIR / FECHAR  (botão + tecla F4)
+-- ══════════════════════════════════════
+ToggleBtn.MouseButton1Click:Connect(function()
+    Panel.Visible = not Panel.Visible
+end)
+
+UserInputService.InputBegan:Connect(function(input, gpe)
+    if gpe then return end
+    if input.KeyCode == Enum.KeyCode.F4 then
+        Panel.Visible = not Panel.Visible
+    end
+end)
+
+-- ══════════════════════════════════════
+--  LOOP PRINCIPAL
+-- ══════════════════════════════════════
+RunService.RenderStepped:Connect(function()
+    UpdateESP()
+end)
+
+print("[ESP] Script carregado! Pressione F4 ou clique no botão para abrir o menu.")
